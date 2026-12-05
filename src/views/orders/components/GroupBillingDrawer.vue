@@ -489,7 +489,17 @@
               </div>
               <div class="sc-group-metrics">
                 <span>尾款合计 <b :class="moneyClass(groupTailNet(group).cny)">{{ formatMoneyPair(groupTailNet(group).cny, groupTailNet(group).usd) }}</b></span>
-                <span>组总差额 <b :class="moneyClass(groupTotalNet(group).cny)">{{ formatMoneyPair(groupTotalNet(group).cny, groupTotalNet(group).usd) }}</b></span>
+                <span class="sc-group-diff">
+                  组总差额
+                  <b :class="moneyClass(groupTotalNet(group).cny)">{{ formatMoneyPair(groupTotalNet(group).cny, groupTotalNet(group).usd) }}</b>
+                  <span
+                    v-if="groupHasSettlementApply(group) && !groupAdjustedCleared(group)"
+                    class="sc-adjusted-remain"
+                  >
+                    调整后
+                    <b :class="moneyClass(groupAdjustedNet(group).cny)">{{ formatMoneyPair(groupAdjustedNet(group).cny, groupAdjustedNet(group).usd) }}</b>
+                  </span>
+                </span>
               </div>
               <div class="sc-group-pick">
                 <label
@@ -501,7 +511,7 @@
                     :checked="group.basicSelected"
                     @change="(checked: any) => {
                       focusSettlementGroup(group)
-                      group.basicSelected = checkboxChecked(checked)
+                      setBasicSelected(group, checkboxChecked(checked))
                     }"
                   />
                   <span>{{ group.basicSelected ? '基础款已选' : '基础款未选' }}</span>
@@ -524,7 +534,7 @@
             <div v-for="task in activeSettlementGroup.tasks" :key="task.id" class="sc-task-row">
               <a-checkbox
                 :checked="task.selected"
-                @change="(checked: any) => { task.selected = checkboxChecked(checked) }"
+                @change="(checked: any) => { setTaskSelected(task, checkboxChecked(checked)) }"
               />
               <div class="sc-task-main">
                 <div class="sc-task-no">{{ task.taskNo }}</div>
@@ -701,11 +711,15 @@ import {
   buildSettlementConfirmGroups,
   canSelectBasic,
   formatMoneyPair,
+  groupAdjustedCleared,
+  groupAdjustedNet,
   groupCheckState,
+  groupHasSettlementApply,
   groupTailSelectedCount,
-  selectedBasicGroupKeys,
   selectedTaskIdsFromGroups,
+  setBasicSelected,
   setGroupChecked,
+  setTaskSelected,
   settlementSummaryText,
   signedBasicAmounts,
   signedTailAmounts,
@@ -1994,11 +2008,22 @@ function fillSettlementConfirmRows() {
   const refundCny = recordMode.value === 'refund' ? Number(recordForm.value.amount_cny || 0) : enteredCny
   settlementEnteredCny.value = recordMode.value === 'refund' ? Math.max(0, refundCny) : Math.max(0, enteredCny)
   settlementEnteredUsd.value = recordMode.value === 'refund' ? 0 : Math.max(0, enteredUsd)
+  // 推荐预算：补款含已加入的账面抵消；纯抵消用来源冲减合计
+  let budgetCny = settlementEnteredCny.value
+  let budgetUsd = settlementEnteredUsd.value
+  if (recordMode.value === 'supplement') {
+    budgetCny += Number(pendingOffset.value?.totalAmount || 0)
+  } else if (recordMode.value === 'offset') {
+    const fromCards = offsetSourceSettleCards.value.reduce((sum, card) => sum + Number(card.offsetUseCny || 0), 0)
+    const fromDraft = (offsetDraft.value?.sources || []).reduce((sum, row) => sum + Number(row.amount || 0), 0)
+    budgetCny = fromCards > 0 ? fromCards : fromDraft
+    budgetUsd = 0
+  }
   const baseGroups = buildSettlementConfirmGroups(localOrders.value)
   const recommended = applySettlementAutoSelect(
     baseGroups,
-    settlementEnteredCny.value,
-    settlementEnteredUsd.value,
+    budgetCny,
+    budgetUsd,
     recordMode.value,
   )
   settlementConfirmGroups.value = recommended
@@ -2027,28 +2052,63 @@ function toggleSettlementRecommend() {
   }
 }
 
-/** 勾选基础→已完成；勾选尾款→已结算（列表尾款显示 -）；未勾选的尾款差额保留 */
+/** 勾选基础/尾款按本次冲减落库：冲完才改已完成/已结算；冲不完只减金额、状态不变 */
 async function applySettlementConfirmSelections() {
-  const basicKeys = new Set(selectedBasicGroupKeys(settlementConfirmGroups.value))
-  const tailIds = new Set(selectedTaskIdsFromGroups(settlementConfirmGroups.value).map(String))
+  const groupByKey = new Map(settlementConfirmGroups.value.map(group => [String(group.key), group]))
+  const taskById = new Map<string, { group: SettlementConfirmGroup, task: SettlementConfirmGroup['tasks'][number] }>()
+  for (const group of settlementConfirmGroups.value) {
+    for (const task of group.tasks) {
+      if (task.selected) taskById.set(String(task.id), { group, task })
+    }
+  }
   const touched = new Map<string, any>()
 
   for (const order of localOrders.value) {
     const basicId = String(order?.task_basic_id ?? order?.task_basic?.id ?? '')
-    if (basicKeys.has(basicId)) {
-      order._groupBillingStatus = 1
-      order._groupBasicEntryCny = null
-      order._groupBasicEntryUsd = null
-      if (order.task_basic) {
-        order.task_basic.basic_entry_amount_cny = 0
-        order.task_basic.basic_entry_amount_usd = 0
+    const group = groupByKey.get(basicId)
+    if (group?.basicSelected && canSelectBasic(group.basicStatus)) {
+      const applyCny = group.basicApplyCny != null ? Math.min(group.basicCny, Math.max(0, group.basicApplyCny)) : group.basicCny
+      const applyUsd = group.basicApplyUsd != null ? Math.min(group.basicUsd, Math.max(0, group.basicApplyUsd)) : group.basicUsd
+      const remainCny = Math.max(0, Number((group.basicCny - applyCny).toFixed(2)))
+      const remainUsd = Math.max(0, Number((group.basicUsd - applyUsd).toFixed(2)))
+      if (remainCny <= 0.009 && remainUsd <= 0.009) {
+        order._groupBillingStatus = 1
+        order._groupBasicEntryCny = null
+        order._groupBasicEntryUsd = null
+        if (order.task_basic) {
+          order.task_basic.basic_entry_amount_cny = 0
+          order.task_basic.basic_entry_amount_usd = 0
+        }
+      } else {
+        // 冲不完：金额减少，状态仍为未完成/富余
+        order._groupBillingStatus = group.basicStatus
+        order._groupBasicEntryCny = remainCny
+        order._groupBasicEntryUsd = remainUsd
+        if (order.task_basic) {
+          order.task_basic.basic_entry_amount_cny = remainCny
+          order.task_basic.basic_entry_amount_usd = remainUsd
+        }
       }
       touched.set(String(order.id), order)
     }
-    if (tailIds.has(String(order.id))) {
-      order._groupPaymentStatus = 4
-      order._groupArrearsAmount = null
-      order._groupArrearsUsd = ''
+
+    const picked = taskById.get(String(order.id))
+    if (picked?.task) {
+      const task = picked.task
+      const applyCny = task.applyCny != null ? Math.min(task.amountCny, Math.max(0, task.applyCny)) : task.amountCny
+      const applyUsd = task.applyUsd != null ? Math.min(task.amountUsd, Math.max(0, task.applyUsd)) : task.amountUsd
+      const remainCny = Math.max(0, Number((task.amountCny - applyCny).toFixed(2)))
+      const remainUsd = Math.max(0, Number((task.amountUsd - applyUsd).toFixed(2)))
+      if (remainCny <= 0.009 && remainUsd <= 0.009) {
+        order._groupPaymentStatus = 4
+        order._groupArrearsAmount = null
+        order._groupArrearsUsd = ''
+      } else {
+        // 冲不完：保留有欠/有余，只减差额
+        order._groupPaymentStatus = task.paymentStatus
+        order._groupArrearsAmount = remainCny
+        order._groupArrearsUsd = remainUsd
+      }
       touched.set(String(order.id), order)
     }
   }
@@ -2623,6 +2683,21 @@ async function saveBatchRecord(trace?: GroupOffsetTrace, phase: 'open-diff' | 's
   color: var(--eva-text-secondary, #6b7280);
 }
 .sc-group-metrics b { font-weight: 700; }
+.sc-group-diff {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+.sc-adjusted-remain {
+  margin-left: 4px;
+  color: var(--eva-text, #1a1a2e);
+  font-weight: 700;
+}
+.sc-adjusted-remain b {
+  font-size: 13px;
+  font-weight: 800;
+}
 .sc-group-pick {
   margin-top: 8px;
   display: flex;

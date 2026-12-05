@@ -12,6 +12,9 @@ export type SettlementConfirmTask = {
   amountCny: number
   amountUsd: number
   selected: boolean
+  /** 本次冲减绝对值；未设且已选=整笔；部分冲时小于 amount */
+  applyCny?: number
+  applyUsd?: number
 }
 
 export type SettlementConfirmGroup = {
@@ -25,6 +28,9 @@ export type SettlementConfirmGroup = {
   basicCny: number
   basicUsd: number
   basicSelected: boolean
+  /** 基础款本次冲减绝对值；未设且已选=整笔 */
+  basicApplyCny?: number
+  basicApplyUsd?: number
   tasks: SettlementConfirmTask[]
 }
 
@@ -45,7 +51,7 @@ function asText(value: unknown) {
   return String(value ?? '').trim()
 }
 
-/** 完成/截单时间：优先 finished_at，否则已完成/已截单用 created_at */
+/** 完成/截单时间：优先 finished_at，否则已完成/截单用 created_at */
 export function resolveTaskFinishedAt(order: {
   finished_at?: unknown
   created_at?: unknown
@@ -94,6 +100,117 @@ function groupKeyOf(order: any) {
 
 function batchNumberOf(order: any) {
   return String(order?.task_basic?.task_basics_no || order?.task_basics_no || '-')
+}
+
+function clampApply(apply: number | undefined, fullAbs: number, selected: boolean) {
+  if (!selected) return 0
+  if (apply == null || !Number.isFinite(apply)) return Math.max(0, fullAbs)
+  return Math.max(0, Math.min(fullAbs, apply))
+}
+
+function signedFromApply(fullSigned: number, applyAbs: number) {
+  if (Math.abs(fullSigned) < 1e-9 || applyAbs <= 1e-9) return 0
+  return fullSigned < 0 ? -applyAbs : applyAbs
+}
+
+/** 已选基础款的本次冲减（带符号） */
+export function appliedBasicSigned(group: SettlementConfirmGroup) {
+  if (!group.basicSelected || !canSelectBasic(group.basicStatus)) return { cny: 0, usd: 0 }
+  const full = signedBasicAmounts(group.basicStatus, group.basicCny, group.basicUsd)
+  const applyCny = clampApply(group.basicApplyCny, group.basicCny, true)
+  const applyUsd = clampApply(group.basicApplyUsd, group.basicUsd, true)
+  return {
+    cny: signedFromApply(full.cny, applyCny),
+    usd: signedFromApply(full.usd, applyUsd),
+  }
+}
+
+/** 已选尾款的本次冲减（带符号） */
+export function appliedTailSigned(task: SettlementConfirmTask) {
+  if (!task.selected) return { cny: 0, usd: 0 }
+  const full = signedTailAmounts(task.paymentStatus, task.amountCny, task.amountUsd)
+  const applyCny = clampApply(task.applyCny, task.amountCny, true)
+  const applyUsd = clampApply(task.applyUsd, task.amountUsd, true)
+  return {
+    cny: signedFromApply(full.cny, applyCny),
+    usd: signedFromApply(full.usd, applyUsd),
+  }
+}
+
+export function basicRemainAbs(group: SettlementConfirmGroup) {
+  if (!canSelectBasic(group.basicStatus)) return { cny: 0, usd: 0 }
+  if (!group.basicSelected) return { cny: group.basicCny, usd: group.basicUsd }
+  return {
+    cny: Math.max(0, group.basicCny - clampApply(group.basicApplyCny, group.basicCny, true)),
+    usd: Math.max(0, group.basicUsd - clampApply(group.basicApplyUsd, group.basicUsd, true)),
+  }
+}
+
+export function tailRemainAbs(task: SettlementConfirmTask) {
+  if (!task.selected) return { cny: task.amountCny, usd: task.amountUsd }
+  return {
+    cny: Math.max(0, task.amountCny - clampApply(task.applyCny, task.amountCny, true)),
+    usd: Math.max(0, task.amountUsd - clampApply(task.applyUsd, task.amountUsd, true)),
+  }
+}
+
+export function isBasicPartialApply(group: SettlementConfirmGroup) {
+  if (!group.basicSelected || !canSelectBasic(group.basicStatus)) return false
+  const remain = basicRemainAbs(group)
+  return remain.cny > 0.009 || remain.usd > 0.009
+}
+
+export function isTailPartialApply(task: SettlementConfirmTask) {
+  if (!task.selected) return false
+  const remain = tailRemainAbs(task)
+  return remain.cny > 0.009 || remain.usd > 0.009
+}
+
+export function groupHasSettlementApply(group: SettlementConfirmGroup) {
+  if (group.basicSelected && canSelectBasic(group.basicStatus)) {
+    const applied = appliedBasicSigned(group)
+    if (Math.abs(applied.cny) > 0.009 || Math.abs(applied.usd) > 0.009) return true
+  }
+  return group.tasks.some((task) => {
+    if (!task.selected) return false
+    const applied = appliedTailSigned(task)
+    return Math.abs(applied.cny) > 0.009 || Math.abs(applied.usd) > 0.009
+  })
+}
+
+/** 调整后组差额：未选保留原值，已选按冲减后剩余（同号） */
+export function groupAdjustedNet(group: SettlementConfirmGroup) {
+  let cny = 0
+  let usd = 0
+  if (canSelectBasic(group.basicStatus)) {
+    const full = signedBasicAmounts(group.basicStatus, group.basicCny, group.basicUsd)
+    if (!group.basicSelected) {
+      cny += full.cny
+      usd += full.usd
+    } else {
+      const remain = basicRemainAbs(group)
+      cny += signedFromApply(full.cny, remain.cny)
+      usd += signedFromApply(full.usd, remain.usd)
+    }
+  }
+  for (const task of group.tasks) {
+    const full = signedTailAmounts(task.paymentStatus, task.amountCny, task.amountUsd)
+    if (!task.selected) {
+      cny += full.cny
+      usd += full.usd
+    } else {
+      const remain = tailRemainAbs(task)
+      cny += signedFromApply(full.cny, remain.cny)
+      usd += signedFromApply(full.usd, remain.usd)
+    }
+  }
+  return { cny, usd }
+}
+
+export function groupAdjustedCleared(group: SettlementConfirmGroup) {
+  if (!groupHasSettlementApply(group)) return false
+  const net = groupAdjustedNet(group)
+  return Math.abs(net.cny) <= 0.009 && Math.abs(net.usd) <= 0.009
 }
 
 /** 从组账单本地行生成确认页分组；只收基础未完成/富余或尾款有欠/有余 */
@@ -161,9 +278,17 @@ function canAfford(
   return true
 }
 
+type TryAddResult = {
+  ok: boolean
+  /** 冲减绝对值（与 delta 同币种分量） */
+  applyCny: number
+  applyUsd: number
+  partial: boolean
+}
+
 /**
  * 自动勾选：先基础（按组最早时间），再尾款（按任务完成/截单时间早→晚）；
- * 余款/富余一并计入；在录入金额可覆盖的「净需补」范围内勾选。
+ * 余款/富余一并计入；预算不够整笔时仍勾选并部分冲减。
  * 只填人民币时不卡美元；只填美元时不卡人民币。
  */
 export function applySettlementAutoSelect(
@@ -175,7 +300,14 @@ export function applySettlementAutoSelect(
   const next = groups.map(group => ({
     ...group,
     basicSelected: false,
-    tasks: group.tasks.map(task => ({ ...task, selected: false })),
+    basicApplyCny: undefined,
+    basicApplyUsd: undefined,
+    tasks: group.tasks.map(task => ({
+      ...task,
+      selected: false,
+      applyCny: undefined,
+      applyUsd: undefined,
+    })),
   }))
 
   const budgetCny = Math.max(0, asNumber(enteredCny))
@@ -187,13 +319,47 @@ export function applySettlementAutoSelect(
   let runCny = 0
   let runUsd = 0
 
-  const tryAdd = (deltaCny: number, deltaUsd: number) => {
-    const nextCny = runCny + deltaCny * sign
-    const nextUsd = runUsd + deltaUsd * sign
-    if (!canAfford(nextCny, nextUsd, budgetCny, budgetUsd, constrainCny, constrainUsd)) return false
-    runCny = nextCny
-    runUsd = nextUsd
-    return true
+  const tryAddFullOrPartial = (deltaCny: number, deltaUsd: number): TryAddResult => {
+    const signedCny = deltaCny * sign
+    const signedUsd = deltaUsd * sign
+    const nextCny = runCny + signedCny
+    const nextUsd = runUsd + signedUsd
+    if (canAfford(nextCny, nextUsd, budgetCny, budgetUsd, constrainCny, constrainUsd)) {
+      runCny = nextCny
+      runUsd = nextUsd
+      return {
+        ok: true,
+        applyCny: Math.abs(asNumber(deltaCny)),
+        applyUsd: Math.abs(asNumber(deltaUsd)),
+        partial: false,
+      }
+    }
+
+    // 仅对「增加净需补」的方向做部分冲减；纯富余/余款装不下则跳过
+    const needCny0 = -Math.min(0, runCny)
+    const needUsd0 = -Math.min(0, runUsd)
+    const roomCny = constrainCny ? Math.max(0, budgetCny - needCny0) : Number.POSITIVE_INFINITY
+    const roomUsd = constrainUsd ? Math.max(0, budgetUsd - needUsd0) : Number.POSITIVE_INFINITY
+
+    let applyCny = 0
+    let applyUsd = 0
+    if (signedCny < -1e-9 && roomCny > 1e-9) {
+      applyCny = Math.min(-signedCny, roomCny)
+    }
+    if (signedUsd < -1e-9 && roomUsd > 1e-9) {
+      applyUsd = Math.min(-signedUsd, roomUsd)
+    }
+    if (applyCny <= 1e-9 && applyUsd <= 1e-9) {
+      return { ok: false, applyCny: 0, applyUsd: 0, partial: false }
+    }
+
+    if (applyCny > 1e-9) runCny += -applyCny
+    if (applyUsd > 1e-9) runUsd += -applyUsd
+
+    const fullCny = Math.abs(asNumber(deltaCny))
+    const fullUsd = Math.abs(asNumber(deltaUsd))
+    const partial = applyCny + 1e-9 < fullCny || applyUsd + 1e-9 < fullUsd
+    return { ok: true, applyCny, applyUsd, partial }
   }
 
   const basicItems = next
@@ -202,7 +368,11 @@ export function applySettlementAutoSelect(
 
   for (const group of basicItems) {
     const signed = signedBasicAmounts(group.basicStatus, group.basicCny, group.basicUsd)
-    if (tryAdd(signed.cny, signed.usd)) group.basicSelected = true
+    const result = tryAddFullOrPartial(signed.cny, signed.usd)
+    if (!result.ok) continue
+    group.basicSelected = true
+    group.basicApplyCny = result.applyCny
+    group.basicApplyUsd = result.applyUsd
   }
 
   const tails = next
@@ -214,7 +384,11 @@ export function applySettlementAutoSelect(
 
   for (const { task } of tails) {
     const signed = signedTailAmounts(task.paymentStatus, task.amountCny, task.amountUsd)
-    if (tryAdd(signed.cny, signed.usd)) task.selected = true
+    const result = tryAddFullOrPartial(signed.cny, signed.usd)
+    if (!result.ok) continue
+    task.selected = true
+    task.applyCny = result.applyCny
+    task.applyUsd = result.applyUsd
   }
 
   return next
@@ -229,17 +403,17 @@ export function selectedSettlementNet(groups: SettlementConfirmGroup[]) {
   for (const group of groups) {
     let touched = false
     if (group.basicSelected && canSelectBasic(group.basicStatus)) {
-      const signed = signedBasicAmounts(group.basicStatus, group.basicCny, group.basicUsd)
-      cny += signed.cny
-      usd += signed.usd
+      const applied = appliedBasicSigned(group)
+      cny += applied.cny
+      usd += applied.usd
       basicCount += 1
       touched = true
     }
     for (const task of group.tasks) {
       if (!task.selected) continue
-      const signed = signedTailAmounts(task.paymentStatus, task.amountCny, task.amountUsd)
-      cny += signed.cny
-      usd += signed.usd
+      const applied = appliedTailSigned(task)
+      cny += applied.cny
+      usd += applied.usd
       taskCount += 1
       touched = true
     }
@@ -266,22 +440,52 @@ export function groupTailSelectedCount(group: SettlementConfirmGroup) {
 }
 
 export function groupCheckState(group: SettlementConfirmGroup): 'checked' | 'unchecked' | 'indeterminate' {
-  const basicOn = canSelectBasic(group.basicStatus) ? group.basicSelected : true
+  const basicSelectable = canSelectBasic(group.basicStatus)
+  const basicOn = basicSelectable ? group.basicSelected : true
   const total = group.tasks.length
   const picked = groupTailSelectedCount(group)
+  const hasPartial = (basicSelectable && isBasicPartialApply(group))
+    || group.tasks.some(task => isTailPartialApply(task))
+
   if (total === 0) {
-    if (!canSelectBasic(group.basicStatus)) return 'unchecked'
-    return group.basicSelected ? 'checked' : 'unchecked'
+    if (!basicSelectable) return 'unchecked'
+    if (!group.basicSelected) return 'unchecked'
+    // 冲不完：不能勾满
+    return hasPartial ? 'indeterminate' : 'checked'
   }
-  if (basicOn && picked === total) return 'checked'
-  if ((!canSelectBasic(group.basicStatus) || !group.basicSelected) && picked === 0) return 'unchecked'
+
+  if ((!basicSelectable || !group.basicSelected) && picked === 0) return 'unchecked'
+  if (basicOn && picked === total) {
+    return hasPartial ? 'indeterminate' : 'checked'
+  }
   return 'indeterminate'
 }
 
-/** 组勾选：基础（若可）+ 组下全部尾款任务 */
+/** 组勾选：基础（若可）+ 组下全部尾款任务；手动勾选按整笔（清掉部分冲标记） */
 export function setGroupChecked(group: SettlementConfirmGroup, checked: boolean) {
-  if (canSelectBasic(group.basicStatus)) group.basicSelected = checked
-  group.tasks.forEach((task) => { task.selected = checked })
+  if (canSelectBasic(group.basicStatus)) {
+    group.basicSelected = checked
+    group.basicApplyCny = undefined
+    group.basicApplyUsd = undefined
+  }
+  group.tasks.forEach((task) => {
+    task.selected = checked
+    task.applyCny = undefined
+    task.applyUsd = undefined
+  })
+}
+
+/** 单条尾款勾选变化时清掉部分冲标记（改为整笔语义） */
+export function setTaskSelected(task: SettlementConfirmTask, checked: boolean) {
+  task.selected = checked
+  task.applyCny = undefined
+  task.applyUsd = undefined
+}
+
+export function setBasicSelected(group: SettlementConfirmGroup, checked: boolean) {
+  group.basicSelected = checked
+  group.basicApplyCny = undefined
+  group.basicApplyUsd = undefined
 }
 
 export function settlementSummaryText(groups: SettlementConfirmGroup[], enteredCny: number, enteredUsd: number) {
@@ -334,7 +538,7 @@ export function checkedDiffSummaryText(
 ) {
   const picked = new Set(selected)
   const checked = rows.filter(row => picked.has(row.id))
-  return `共${checked.length}任务`
+  return `已选${checked.length}任务`
 }
 
 export function billTaskIds(rows: { id: string }[], selected: string[]) {
