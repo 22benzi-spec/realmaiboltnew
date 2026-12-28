@@ -297,7 +297,7 @@ export function applySettlementAutoSelect(
   enteredUsd: number,
   mode: SettlementConfirmMode = 'supplement',
 ) {
-  const next = groups.map(group => ({
+  const next: SettlementConfirmGroup[] = groups.map(group => ({
     ...group,
     basicSelected: false,
     basicApplyCny: undefined,

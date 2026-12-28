@@ -1,6 +1,7 @@
 import dayjs from 'dayjs'
 import { formatReviewLevelText } from './reviewLevel'
 import { generateMockOrders } from './mockData'
+import { hasAmount, planBatchOffset, readBatchOffset, type BatchOffsetInput } from './batchOffset'
 import { getPrototypeSubmissions } from '../../components/create-task/dataSource'
 import type { ApiResponse, ReceiveListParams, ReceiveFeedbackSavePayload, ReceiveBillStatusPayload, ReceiveBillRecordPayload } from './types'
 export type { ReceiveListItem, ReceiveStatisticsData } from './types'
@@ -397,6 +398,7 @@ function target(state: PrototypeState, id: number | string) {
 function settlementOf(row: any): 1 | 2 | 3 {
   const bill = row.bill?.[0]
   const payment = number(bill?.payment_status)
+  if (bill?.tailClearedByBatch && payment === 4 && number(bill.basic_bill_status) !== 1) return 2
   if (payment === 4) return 3 // 已结算
   const basic = number(bill?.basic_bill_status)
   if (basic === 1 && payment === 1) return 1 // 无需补退
@@ -480,27 +482,78 @@ function overviewTask(row: any) {
     offset_amount: row.bill_details.offset_amount, refund_amount: row.bill_details.refund_amount,
     pending_settlement_diff: row.bill_details.pending_settlement_diff }
 }
+
+function batchMembers(state: PrototypeState, groupId: number) {
+  return state.orders.filter(row => row.task_basic_id === groupId && !state.deleted.includes(row.id))
+}
+
+// 本批抵消只核销已有余额。组内两方和一条组级记录一起写入，不产生收付款或折算入账。
+export async function saveBatchOffset(input: BatchOffsetInput) {
+  const { group, selected, amount, operator, remark } = copy(input)
+  return transact(state => {
+    const members = batchMembers(state, group.id)
+    if (!members.length) throw new Error('当前批次已不存在')
+    const current = readBatchOffset(members)
+    if (current.batchNumber !== group.batchNumber || current.taskCount !== group.taskCount
+      || JSON.stringify(current.lines) !== JSON.stringify(group.lines)) {
+      throw new Error('本批账款已变动，请重新打开组账单核对。')
+    }
+    const plan = planBatchOffset(current, selected, amount)
+    if (plan.error) throw new Error(plan.error)
+    const changes = plan.lines.filter(line => hasAmount(line.applied))
+    for (const { key, remaining, side } of changes) {
+      const cleared = !hasAmount(remaining)
+      if (key === 'basic') {
+        for (const row of members) {
+          row.task_basic.basic_entry_amount_cny = remaining.cny
+          row.task_basic.basic_entry_amount_usd = remaining.usd
+          if (cleared) Object.assign(row.bill[0], { basic_bill_status: 1, basic_bill_status_label: basicNames[1] })
+        }
+      } else {
+        const row = members.find(item => String(item.id) === key)
+        const bill = row.bill[0]
+        bill.arrears_amount = money(remaining.cny)
+        bill.arrears_usd_amount = remaining.usd
+        if (cleared) Object.assign(bill, { payment_status: 4, payment_status_label: paymentNames[4], tailClearedByBatch: true })
+        row.bill_details.pending_settlement_diff = side === 'credit' ? remaining.cny : -remaining.cny
+      }
+    }
+    const id = state.nextId++
+    state.operations.push({ type: 'batchOffset', id, groupId: current.id, batchNumber: current.batchNumber,
+      changes, amount, operator, remark: remark.trim(), at: new Date().toISOString() })
+    return ok({ id })
+  })
+}
+
 export async function postReceiveBatchBill(taskIds: number[]) { return transact(state => {
   const rows = [...new Set(taskIds.map(Number))].map(id => target(state, id)); if (!rows.length) throw new Error('请选择任务')
   const groups = Array.from(new Set(rows.map(row => row.task_basic_id))).map(id => {
     const members = rows.filter(row => row.task_basic_id === id)
     const sum = (key: string) => members.reduce((n, row) => n + number(row.bill_details[key]), 0)
     return { task_basic_id: id, task_basics_no: members[0].task_basic.task_basics_no, employee_name: members[0].employee.name,
+      batchOffset: readBatchOffset(batchMembers(state, id)),
       task_count: members.length, actual_receivable_amount: sum('actual_receivable_amount'), income_flow_amount: sum('income_flow_amount'),
       offset_amount: sum('offset_amount'), refund_amount: sum('refund_amount'), pending_settlement_diff: sum('pending_settlement_diff'), is_merge_operation: 0,
       tasks: members.map(overviewTask) }
   })
   const sum = (key: string) => groups.reduce((n, group: any) => n + number(group[key]), 0)
+  const batchRecords = state.operations
+    .filter(op => op.type === 'batchOffset' && groups.some(group => group.task_basic_id === op.groupId))
+    .map(op => ({
+      flow_id: op.id, flow_no: `OFFSET-${op.id}`, transaction_type_label: '本批抵消', direction_label: '账面抵消',
+      created_at: dayjs(op.at).format('YYYY-MM-DD HH:mm:ss'), cny_amount: op.amount.cny, usd_amount: op.amount.usd,
+      finance_remark: op.remark, batchOffset: op,
+    }))
   return ok({ task_basic: rows[0].task_basic, bill_overview: { list: groups, total: { task_count: rows.length,
     actual_receivable_amount: sum('actual_receivable_amount'), income_flow_amount: sum('income_flow_amount'), offset_amount: sum('offset_amount'), refund_amount: sum('refund_amount'), pending_settlement_diff: sum('pending_settlement_diff') } },
-    flow_links: rows.flatMap(row => row.bill_details.bill_record.map((record: any) => ({
+    flow_links: [...batchRecords, ...rows.flatMap(row => row.bill_details.bill_record.map((record: any) => ({
       ...record, flow_id: record.id, flow_no: `FLOW-${record.id}`, task_no: row.task_no, task_id: row.id,
       cny_amount: record.bill_cny_amount, usd_amount: record.bill_usd_amount,
       finance_remark: record.remark,
       transaction_type_label: record.bill_type_label,
       direction: record.bill_type === 2 ? 2 : record.bill_type === 3 ? 3 : 1,
       direction_label: record.bill_type === 2 ? '支出' : record.bill_type === 3 ? '账面抵消' : '收入',
-    }))) })
+    })))] })
 }) }
 export async function createReceiveBillRecord(payload: ReceiveBillRecordPayload, trace?: (step: string, data?: any) => void) { return transact(state => {
   trace?.('prototype:save-start')

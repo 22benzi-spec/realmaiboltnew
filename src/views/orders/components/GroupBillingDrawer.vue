@@ -2,7 +2,7 @@
   <a-drawer
     :open="open"
     :title="groupDrawerTitle"
-    width="1400"
+    width="min(1400px, 100vw)"
     placement="right"
     :body-style="{ padding: '0', background: 'var(--eva-bg-soft, #f8f9fb)' }"
     @close="emit('close')"
@@ -254,6 +254,14 @@
           </div>
 
           <div class="gb-section settle-section">
+            <div v-for="(group, index) in batchGroups" :key="group.id" class="batch-net">
+              <span v-if="batchGroups.length > 1">{{ group.batchNumber }}</span>
+              <span>本批净额 <strong>{{ group.issue ? '待核对' : formatBatchNet(group.net) }}</strong></span>
+              <span v-if="!group.issue && hasAmount(group.limit)">可抵消 <b>{{ formatBatchMoney(group.limit) }}</b></span>
+              <span v-if="batchBlocked">{{ batchBlocked }}</span>
+              <span v-else-if="group.issue">{{ group.issue }}</span>
+              <span v-else-if="group.taskCount !== billGroupRows[index]?.orders.length">按整批 {{ group.taskCount }} 个任务计算</span>
+            </div>
             <div class="section-header">
               <span class="section-title">结算账单</span>
               <a-button size="small" class="settle-copy-btn" @click="copySettleBill">复制</a-button>
@@ -289,13 +297,25 @@
             <div v-for="payment in displayGroupPayments" :key="payment.id" class="payment-line">
               <span class="payment-line-date">{{ payment.payment_date || '-' }}</span>
               <span class="payment-line-number">{{ payment.flow_no }}</span>
-              <span><a-tag :color="getPaymentTypeColor(payment.payment_type)" size="small">{{ payment.payment_type }}</a-tag></span>
+              <span><a-tag :color="payment.batchOffset ? 'blue' : getPaymentTypeColor(payment.payment_type)" size="small">{{ payment.payment_type }}</a-tag></span>
               <span><a-tag :color="getPaymentDirectionColor(payment.direction)" size="small">{{ payment.direction }}</a-tag></span>
-              <span :class="payment.direction === '支出' ? 'payment-line-refund' : payment.direction === '账面抵消' ? 'payment-line-offset' : 'payment-line-income'">
+              <span v-if="payment.batchOffset" class="payment-line-offset">{{ formatBatchMoney(payment.batchOffset.amount) }}</span>
+              <span v-else :class="payment.direction === '支出' ? 'payment-line-refund' : payment.direction === '账面抵消' ? 'payment-line-offset' : 'payment-line-income'">
                 {{ payment.direction === '支出' ? '-' : payment.direction === '账面抵消' ? '抵 ' : '+' }}¥{{ Math.abs(Number(payment.amount_cny || 0)).toFixed(2) }}
               </span>
-              <span class="payment-line-meta">{{ payment.payment_method || '-' }}</span>
-              <span class="payment-line-notes">{{ payment.finance_remark }}</span>
+              <span class="payment-line-meta">{{ payment.batchOffset ? '批内核销' : payment.payment_method || '-' }}</span>
+              <div v-if="payment.batchOffset" class="payment-line-notes">
+                <details>
+                  <summary>抵消明细 · {{ payment.batchOffset.operator }}</summary>
+                  <div>{{ payment.batchOffset.batchNumber }}</div>
+                  <div v-for="line in payment.batchOffset.changes" :key="line.key">
+                    {{ line.taskNo }} {{ line.label }} {{ formatBatchMoney(line.balance) }} → {{ hasAmount(line.remaining) ? formatBatchMoney(line.remaining) : '结清' }}
+                    （抵 {{ formatBatchMoney(line.applied) }}）
+                  </div>
+                </details>
+                {{ payment.finance_remark }}
+              </div>
+              <span v-else class="payment-line-notes">{{ payment.finance_remark }}</span>
             </div>
           </div>
         </div>
@@ -632,6 +652,7 @@
     </a-modal>
     <OffsetRecordModal
       v-model:open="directOffsetOpen"
+      :batch-mode="batchMode"
       v-model:draft="offsetDraft"
       v-model:debt-status="recordForm.update_debt_status"
       v-model:debt-amount="recordForm.debt_amount"
@@ -652,11 +673,25 @@
       :confirm-loading="recordSaving || uploading"
       @cancel="handleDirectOffsetCancel"
     >
+      <template #type>
+        <a-radio-group
+          :value="batchMode ? 'batch' : offsetDraft.type"
+          :disabled="recordSaving" aria-label="抵消类型" @change="switchOffsetType"
+        >
+          <a-radio-button value="batch" :disabled="!batchDraft">本批抵消</a-radio-button>
+          <a-radio-button :value="1">余款抵消</a-radio-button>
+          <a-radio-button :value="2">随单补款</a-radio-button>
+        </a-radio-group>
+      </template>
+      <template #batch>
+        <BatchOffsetPanel v-if="batchDraft" v-model="batchDraft" :groups="batchGroups" :blocked="batchBlocked" />
+      </template>
       <template #footer>
         <div class="offset-record-footer">
           <a-button v-show="false" data-group-offset-log @click="exportOffsetLog">导出日志</a-button>
-          <a-button @click="handleDirectOffsetCancel">取消</a-button>
-          <span @click.capture="captureOffsetSaveClick">
+          <a-button :disabled="batchMode && recordSaving" @click="handleDirectOffsetCancel">取消</a-button>
+          <a-button v-if="batchMode" type="primary" :loading="recordSaving" :disabled="!canSaveBatch" @click="confirmBatchOffset">确认抵消</a-button>
+          <span v-else @click.capture="captureOffsetSaveClick">
             <a-button type="primary" :loading="recordSaving || uploading" @click="saveOffsetFromFooter">保存抵消</a-button>
           </span>
         </div>
@@ -686,6 +721,12 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { PlusOutlined } from '@ant-design/icons-vue'
 import dayjs from 'dayjs'
+import { useCurrentUser } from '../../../composables/useCurrentUser'
+import BatchOffsetPanel from './BatchOffsetPanel.vue'
+import {
+  createBatchOffsetDraft, formatBatchMoney, formatBatchNet, hasAmount, planBatchOffset,
+  type BatchOffsetDraft, type BatchOffsetGroup,
+} from '../batchOffset'
 
 import { getCommonOptions, searchTaskGroup, uploadCommonFile } from '../prototypeService'
 import { getTransactionFlowEnums } from '../prototypeService'
@@ -694,6 +735,7 @@ import {
   createReceiveBillRecord,
   getReceiveList,
   postReceiveBatchBill,
+  saveBatchOffset,
   saveReceiveBillStatus,
 } from '../prototypeService'
 import { submittedArrearsUsdAmount } from '../billStatusPayload'
@@ -797,7 +839,10 @@ const apiTaskBasic = computed(() => effectiveBillData.value?.task_basic || null)
 const apiBillPayload = computed(() => readReceiveBillGroups(effectiveBillData.value))
 const apiBillTotal = computed(() => apiBillPayload.value.total)
 const apiBillOverview = computed(() => apiBillPayload.value.tasks)
+const batchGroups = computed<BatchOffsetGroup[]>(() => apiBillPayload.value.groups
+  .map((group: any) => group.batchOffset).filter(Boolean))
 const apiFlowLinks = computed(() => Array.isArray(effectiveBillData.value?.flow_links) ? effectiveBillData.value.flow_links : [])
+const hasBatchOffsets = computed(() => apiFlowLinks.value.some((flow: any) => flow.batchOffset))
 const displayGroupData = computed(() => {
   const taskBasic = apiTaskBasic.value
   if (!taskBasic) return props.groupData
@@ -963,7 +1008,7 @@ function settleCopyOrders() {
   })))
 }
 
-const settleBillSourceText = computed(() => buildBillCopyText(settleCopyOrders()))
+const settleBillSourceText = computed(() => buildBillCopyText(settleCopyOrders(), hasBatchOffsets.value))
 
 async function copyBillText(text: string) {
   if (navigator?.clipboard?.writeText) {
@@ -1027,6 +1072,7 @@ function taskBill(order: any) {
 
 function normalizeApiOverviewOrder(order: any) {
   const sourceOrder = props.groupOrders.find(item => String(item.id) === String(order.id)) || {}
+  const basic = order.task_basic ?? sourceOrder.task_basic
   const bill = taskBill(order)
   return {
     ...sourceOrder,
@@ -1041,8 +1087,8 @@ function normalizeApiOverviewOrder(order: any) {
       ...(sourceOrder.task_basic || {}),
       id: order.task_basic_id ?? sourceOrder.task_basic?.id,
       task_basics_no: order.task_basics_no ?? sourceOrder.task_basic?.task_basics_no,
-      basic_entry_amount_cny: sourceOrder.task_basic?.basic_entry_amount_cny,
-      basic_entry_amount_usd: sourceOrder.task_basic?.basic_entry_amount_usd,
+      basic_entry_amount_cny: basic?.basic_entry_amount_cny,
+      basic_entry_amount_usd: basic?.basic_entry_amount_usd,
     },
     bill,
     arrears_usd_amount: order.arrears_usd_amount,
@@ -1053,8 +1099,8 @@ function normalizeApiOverviewOrder(order: any) {
     _groupBillingStatus: deriveBillingStatusFromBill(bill),
     _groupPaymentStatus: derivePaymentStatusFromBill(bill),
     _groupArrearsAmount: getBillArrearsAmount(bill),
-    _groupBasicEntryCny: groupBasicEntryInputValue(sourceOrder.task_basic?.basic_entry_amount_cny),
-    _groupBasicEntryUsd: groupBasicEntryInputValue(sourceOrder.task_basic?.basic_entry_amount_usd),
+    _groupBasicEntryCny: groupBasicEntryInputValue(basic?.basic_entry_amount_cny),
+    _groupBasicEntryUsd: groupBasicEntryInputValue(basic?.basic_entry_amount_usd),
   }
 }
 
@@ -1150,6 +1196,7 @@ const displayGroupPayments = computed<any[]>(() =>
       direction: flow.direction_label || mapDirection(flow.direction),
       flow_no: flow.flow_no,
       finance_remark: flow.finance_remark,
+      batchOffset: flow.batchOffset,
     }))
     : localOrders.value.flatMap(order =>
       getBillRecords(order).map((record: any) => ({
@@ -1164,7 +1211,8 @@ const displayGroupPayments = computed<any[]>(() =>
 const pendingDiffOrderCount = computed(() =>
   localOrders.value.filter(order =>
     [2, 3].includes(Number(order._groupPaymentStatus))
-    && Number(order._groupArrearsAmount || 0) > 0.005,
+    && (Number(order._groupArrearsAmount || 0) > 0.005
+      || (hasBatchOffsets.value && hasGroupUsd(order._groupArrearsUsd))),
   ).length,
 )
 function mapDirection(direction: any) {
@@ -1279,6 +1327,7 @@ async function saveStatusEdits() {
   try {
     for (const order of dirty) await saveOrderStatus(order)
     rememberStatusSnapshot(localOrders.value)
+    await refreshBatchBill()
     message.success('修改已保存')
     emit('updated')
   } catch (error: any) {
@@ -1471,6 +1520,44 @@ const categoryOptions = [
 ]
 const recordForm = ref(createRecordForm('supplement'))
 const offsetDraft = ref(createOffsetDraft())
+const { currentUser } = useCurrentUser()
+const batchMode = ref(false)
+const batchDraft = ref<BatchOffsetDraft>()
+const batchBlocked = computed(() => statusSaving.value || dirtyStatusOrders().length
+  ? '当前显示已保存的净额，请先保存账款修改。' : '')
+const canSaveBatch = computed(() => {
+  const draft = batchDraft.value
+  return !!draft && !batchBlocked.value && !planBatchOffset(draft.group, draft.selected, draft.amount).error
+})
+
+function switchOffsetType(event: { target: { value: 'batch' | 1 | 2 } }) {
+  const type = event.target.value
+  batchMode.value = type === 'batch'
+  if (type !== 'batch') offsetDraft.value.type = type
+}
+
+async function confirmBatchOffset() {
+  if (!batchDraft.value || !canSaveBatch.value || recordSaving.value) return
+  recordSaving.value = true
+  try {
+    const { group, selected, amount } = batchDraft.value
+    await saveBatchOffset({
+      group, selected, amount, operator: currentUser.value.name, remark: recordForm.value.remark,
+    })
+    directOffsetOpen.value = false
+    emit('updated')
+    try {
+      await refreshBatchBill()
+      message.success('本批抵消已记录')
+    } catch {
+      message.warning('抵消已保存，请重新打开组账单查看最新余额。')
+    }
+  } catch (error: any) {
+    message.error(error?.message || '本批抵消保存失败')
+  } finally {
+    recordSaving.value = false
+  }
+}
 
 function createRecordForm(mode: RecordMode) {
   return {
@@ -1650,9 +1737,13 @@ function openRecordModal(mode: RecordMode) {
   recordForm.value = createRecordForm(mode)
   if (mode === 'offset') {
     offsetDraft.value = createOffsetDraft()
+    const available = batchGroups.value.find(group => !group.issue && hasAmount(group.limit))
+    const group = available ?? batchGroups.value[0]
+    batchDraft.value = group ? createBatchOffsetDraft(group) : undefined
+    batchMode.value = !!available
     directOffsetPreviewCards.value = []
     directOffsetOpen.value = true
-    seedDirectOffsetDemoIfNeeded()
+    seedDirectOffsetDemoIfNeeded({ silent: batchMode.value })
     void loadCountryOptions()
     void loadSupplementCategories()
     return
@@ -1905,6 +1996,7 @@ function exportOffsetLog() {
 }
 
 function handleDirectOffsetCancel() {
+  if (batchMode.value && recordSaving.value) return
   createGroupOffsetTrace()('handleRecordCancel:direct-offset', { busy: recordSaving.value || uploading.value })
   offsetSaveClickTrace = undefined
   directOffsetOpen.value = false
@@ -2948,6 +3040,12 @@ async function saveBatchRecord(trace?: GroupOffsetTrace, phase: 'open-diff' | 's
   font-size: 12px;
 }
 .settle-section { margin-top: 16px; }
+.batch-net { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 24px; padding: 10px 14px; margin-bottom: 12px; border-radius: 6px; background: var(--eva-bg-soft, #f8fafc); font-size: 13px; color: var(--eva-text-secondary, #6b7280); }
+.batch-net strong, .batch-net b { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.batch-net strong { font-size: 15px; color: var(--eva-text, #1a1a2e); }
+.batch-net b, .payment-line-notes summary { color: var(--eva-link, #2563eb); }
+.payment-line-notes summary { cursor: pointer; }
+.payment-line-notes details[open] div { margin-top: 6px; font-size: 12px; }
 .settle-section .section-header { justify-content: space-between; }
 .settle-copy-btn { margin-left: auto; }
 .bill-editable-text { font-family: monospace; font-size: 13px; line-height: 1.8; }

@@ -1,7 +1,7 @@
 <template>
   <div class="offset-type">
-    <label>类型 <span class="required">*</span></label>
-    <a-radio-group v-model:value="draft.type" class="offset-modes">
+    <label v-if="!externalType">类型 <span class="required">*</span></label>
+    <a-radio-group v-if="!externalType" v-model:value="draft.type" class="offset-modes">
       <a-radio-button :value="1">余款抵消</a-radio-button>
       <a-radio-button :value="2">随单补款</a-radio-button>
     </a-radio-group>
@@ -47,6 +47,7 @@ import { computed } from 'vue'
 import { emptyOffsetSource, emptySurplusDetail, surplusDetailSections, surplusOptions, type OffsetDraft } from './offsetDraft'
 
 defineProps<{
+  externalType?: boolean
   countries: { id: number; country: string }[]
   reviewTypes: { value: string; label: string }[]
 }>()

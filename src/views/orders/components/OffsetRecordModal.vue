@@ -2,7 +2,9 @@
   <a-modal
     :open="open"
     title="录入账面抵消"
-    :width="520"
+    :width="batchMode ? 760 : 520"
+    :style="batchMode ? { top: '4vh' } : undefined"
+    :body-style="batchMode ? { maxHeight: 'calc(92vh - 120px)', overflowY: 'auto' } : undefined"
     :confirm-loading="confirmLoading"
     :ok-text="okText"
     cancel-text="取消"
@@ -13,8 +15,10 @@
       <slot name="footer" />
     </template>
     <div class="offset-record-body">
-      <div v-if="summary" class="batch-record-summary">{{ summary }}</div>
-      <template v-if="showFlowCategories">
+      <slot name="type" />
+      <slot v-if="batchMode" name="batch" />
+      <div v-if="summary && !batchMode" class="batch-record-summary">{{ summary }}</div>
+      <template v-if="showFlowCategories && !batchMode">
         <div class="ar-field">
           <label class="ar-label">一级分类</label>
           <a-select :value="flowPrimary" disabled style="width:100%" :loading="flowCategoryLoading">
@@ -29,6 +33,8 @@
         </div>
       </template>
       <OffsetDraftFields
+        v-if="!batchMode"
+        :external-type="!!$slots.type"
         v-model="draft"
         :countries="countries"
         :review-types="reviewTypes"
@@ -54,7 +60,7 @@
       </div>
       <div class="ar-field">
         <label class="ar-label">账单备注</label>
-        <a-textarea v-model:value="remark" :rows="2" placeholder="账单备注（可选）" />
+        <a-textarea v-model:value="remark" :rows="batchMode ? 1 : 2" placeholder="账单备注（可选）" />
       </div>
     </div>
   </a-modal>
@@ -68,6 +74,7 @@ withDefaults(defineProps<{
   countries: { id: number; country: string }[]
   reviewTypes: { value: string; label: string }[]
   summary?: string
+  batchMode?: boolean
   okText?: string
   confirmLoading?: boolean
   showDebtAmounts?: boolean

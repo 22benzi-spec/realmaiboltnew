@@ -16,19 +16,21 @@ function billCopyDate(createdAt: unknown) {
 
 function formatPreservedDifference(direction: number, amountText: string, usdText?: string) {
   const usd = usdText ? ` / ${usdText}美元` : ''
+  if (direction && !Number(amountText) && usdText) return `${direction > 0 ? '需补' : '需退'} ${usdText}美元`
   if (direction > 0) return `需补 ${amountText} 元${usd}`
   if (direction < 0) return `需退 ${amountText.replace(/^-/, '')} 元${usd}`
   return usd ? `无差价${usd}` : '无差价'
 }
 
 /** 组账单结算账单文本。美元写成「N美元」，合计行同样带美元。（lyx 2026-11-09 改，lyx 2026-11-17 改美元单位和合计） */
-export function buildBillCopyText(orders: any[]) {
+export function buildBillCopyText(orders: any[], afterBatchOffset = false) {
   const lines = orders.map((order) => {
     const explicitNeedAmount = order._bill_need_amount ?? order.arrears_amount ?? order.bill?.arrears_amount
     const amountText = String(explicitNeedAmount ?? '')
     const paymentStatus = Number(order.payment_status)
-    const direction = Number(amountText) === 0 ? 0 : paymentStatus === 2 ? 1 : paymentStatus === 3 ? -1 : 0
     const usdText = billUsdText(order.arrears_usd_amount)
+    const hasBalance = Number(amountText) !== 0 || (afterBatchOffset && !!usdText)
+    const direction = !hasBalance ? 0 : paymentStatus === 2 ? 1 : paymentStatus === 3 ? -1 : 0
     return {
       date: billCopyDate(order.created_at),
       asin: order.asin || order.product?.asin || '—',
@@ -51,6 +53,12 @@ export function buildBillCopyText(orders: any[]) {
   const usdText = sumBillAmountText(signedAmounts(line => line.usdText))
   const totalDirection = Number(amountText) > 0 ? 1 : Number(amountText) < 0 ? -1 : 0
   const totalUsd = billUsdText(usdText.replace(/^-/, ''))
+  // 分币种抵消后可能仅剩美元，或两种尾款合计的收退方向相反。
+  if (afterBatchOffset && totalUsd && Math.sign(Number(usdText)) !== totalDirection) {
+    const cny = totalDirection ? formatPreservedDifference(totalDirection, amountText.replace(/^-/, '')) : ''
+    const usd = formatPreservedDifference(Math.sign(Number(usdText)), '0', totalUsd)
+    return [...lines.map(line => line.text), `账单合计：${[cny, usd].filter(Boolean).join(' / ')}`].join('\n')
+  }
   return [...lines.map(line => line.text), `账单合计：${formatPreservedDifference(totalDirection, amountText.replace(/^-/, ''), totalUsd)}`].join('\n')
 }
 

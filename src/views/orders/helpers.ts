@@ -174,8 +174,12 @@ export function isPaymentCleared(record: any) {
 
 /** 结算状态：无需补退 / 未结算 / 已结算（展示层；已结算暂映射 payment_status=4） */
 export function getSettlementStatus(record: any): '无需补退' | '未结算' | '已结算' {
-  if (isPaymentCleared(record)) return '已结算'
   const bill = getFirstBill(record)
+  if (isPaymentCleared(record)) {
+    // 本批抵消可能仅结清了此任务的尾款，组级待收或富余仍须保留。
+    if (bill?.tailClearedByBatch && Number(bill.basic_bill_status) !== 1) return '未结算'
+    return '已结算'
+  }
   const basic = Number(bill?.basic_bill_status)
   const basicDone = basic === 1 || bill?.basic_bill_status_label === '已完成' || (!basic && !isBasicBillIncomplete(record) && !isBasicBillSurplus(record))
   const payment = Number(bill?.payment_status)
@@ -189,6 +193,7 @@ export function getSettlementStatus(record: any): '无需补退' | '未结算' |
  * 业务约束：先结基础款，故「已结算 + 基础入账未完成」不应出现；若脏数据则不显示「-」。
  */
 export function getTailStatusKind(record: any): 'dash' | 'owed' | 'surplus' | 'none' {
+  if (getFirstBill(record)?.tailClearedByBatch && isPaymentCleared(record)) return 'dash'
   if (getSettlementStatus(record) === '已结算') {
     if (isBasicBillIncomplete(record)) return 'none'
     return 'dash'
